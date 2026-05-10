@@ -1,0 +1,2091 @@
+local compDir = ""
+local paramstr = ""
+local colmap = ""
+
+local info = [[
+Fonctionne avec la version 4.0.1 de Colmp 
+
+Instalation Colmap:
+brew install colmap 
+
+Mise en place du node:
+Après avois mis le média que vous voulez track en entrée de ce node et save votre comp vous pouvez ajouter le saver, la popup pour choisir le chemin s' ouvre et vous pouvez tout de suite la fermer avec cancel puisque le node est déja bien paramétré. Une fois le render éffectué vous pourez lancer l'extraction de featurs.
+
+Si les images sources sont anamorphiques merci d'utiliser un modèle qui séparela focale horizontal et vertical
+]]
+
+local camera_models = {
+    "SIMPLE_PINHOLE", "PINHOLE", "SIMPLE_RADIAL", "RADIAL",
+    "OPENCV", "OPENCV_FISHEYE", "FULL_OPENCV", "FOV",
+    "SIMPLE_RADIAL_FISHEYE", "RADIAL_FISHEYE", "THIN_PRISM_FISHEYE",
+    "RAD_TAN_THIN_PRISM_FISHEYE", "SIMPLE_DIVISION", "DIVISION",
+    "SIMPLE_FISHEYE", "FISHEYE"
+}
+local camera_params = {}
+local camera_model_visibility = {}
+local camera_storage = { LEFT = {}, RIGHT = {} }
+local current_view = "LEFT"
+
+
+local function get_colmap()
+    local sep = package.config:sub(1,1)
+    if sep == "\\" then
+        return "colmap"
+    else
+        local f = io.open("/opt/homebrew/bin/colmap", "r")
+        if f then f:close(); return "/opt/homebrew/bin/colmap" end
+        f = io.open("/usr/local/bin/colmap", "r")
+        if f then f:close(); return "/usr/local/bin/colmap" end
+        return "colmap"
+    end
+end
+
+local colmap = get_colmap()
+
+local json = require("dkjson")
+
+local meta_cache = {
+    raw = nil,
+    map = nil,
+    frame = nil,
+}
+
+local function ParseMetaRawToMap(raw)
+    if not raw or raw == "" then return nil end
+    local t = {}
+    for line in raw:gmatch("[^\r\n]+") do
+        local k, v = line:match("^%s*(.-)%s*=%s*(.*)%s*$")
+        if k and k ~= "" then
+            t[k] = v
+        end
+    end
+    return t
+end
+
+local function GetMetadataRaw(self, req, time)
+    local img = nil
+    if req then
+        img = InImage:GetValue(req)
+    else
+        local src = InImage:GetSource(time or 0)
+        img = src
+    end
+
+    if img and img.Metadata then
+        local lines = {}
+        for k, v in pairs(img.Metadata) do
+            lines[#lines + 1] = k .. " = " .. tostring(v)
+        end
+        table.sort(lines)
+        local raw = table.concat(lines, "\n")
+
+        meta_cache.raw = raw
+        meta_cache.map = nil
+        meta_cache.frame = time
+        self:SetData("CachedMeta", raw) -- compat backward
+        return raw
+    end
+
+    -- 2) fallback cache mémoire
+    if meta_cache.raw and meta_cache.raw ~= "" then
+        return meta_cache.raw
+    end
+
+    -- 3) fallback data Fusion persistée
+    local persisted = self:GetData("CachedMeta")
+    if persisted and persisted ~= "" then
+        meta_cache.raw = persisted
+        meta_cache.map = nil
+        return persisted
+    end
+
+    return nil
+end
+
+local function GetMetadataMap(self, req, time)
+    if meta_cache.map then return meta_cache.map end
+    local raw = GetMetadataRaw(self, req, time)
+    if not raw then return nil end
+    meta_cache.map = ParseMetaRawToMap(raw)
+    return meta_cache.map
+end
+
+local function GetMetadataValue(self, key, req, time)
+    local m = GetMetadataMap(self, req, time)
+    if not m then return nil end
+    return m[key]
+end
+
+local function GetSensorDimensions(make, model, width, height)
+    -- 1. Nettoyage du chemin du Fuse
+    local fusePath = debug.getinfo(1).source:match("@?(.*[\\/])")
+    if not fusePath then fusePath = "" end
+    local jsonPath = fusePath .. "cameras.json"
+    
+    local file = io.open(jsonPath, "r")
+    if not file then 
+        print("Erreur : Impossible d'ouvrir " .. jsonPath)
+        return nil 
+    end
+    
+    local content = file:read("*all")
+    file:close()
+    
+    -- 2. Décodage avec gestion d'erreur
+    local data, pos, err = json.decode(content)
+    if err then
+        print("Erreur JSON : " .. tostring(err))
+        return nil
+    end
+    
+    if not data then return nil end
+    
+    local resKey = math.floor(width) .. "x" .. math.floor(height)
+    
+    -- 3. Accès aux données
+    if data[make] and data[make][model] and data[make][model][resKey] then
+        local dimensions = data[make][model][resKey]
+        return dimensions[1], dimensions[2]
+    end
+    
+    print("Non trouvé dans JSON :", make, model, resKey)
+    return nil, nil
+end
+
+local function GetParamsStrFromStore(store, time)
+    time = time or comp.CurrentTime
+    local selected = camera_models[math.floor(InCameraModel:GetSource(time).Value) + 1]
+    local function getInput(name)
+        return camera_params and camera_params[name]
+    end
+    local function s(name)
+        if store and store[name] ~= nil then return store[name] end
+        local inp = getInput(name)
+        local src = inp and inp:GetSource(time)
+        return (src and src.Value) or 0
+    end
+    local function px(name)
+        if store and type(store[name]) == "table" and store[name][1] ~= nil then return store[name][1] end
+        local inp = getInput(name)
+        local src = inp and inp:GetSource(time)
+        return (src and src.X) or 0
+    end
+    local function py(name)
+        if store and type(store[name]) == "table" and store[name][2] ~= nil then return store[name][2] end
+        local inp = getInput(name)
+        local src = inp and inp:GetSource(time)
+        return (src and src.Y) or 0
+    end
+
+    if selected == "SIMPLE_PINHOLE" or selected == "SIMPLE_FISHEYE" then
+        return string.format("%s,%s,%s", s("f"), px("cxy"), py("cxy"))
+    elseif selected == "PINHOLE" or selected == "FISHEYE" then
+        return string.format("%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"))
+    elseif selected == "SIMPLE_RADIAL" or selected == "SIMPLE_RADIAL_FISHEYE" or selected == "SIMPLE_DIVISION" then
+        return string.format("%s,%s,%s,%s", s("f"), px("cxy"), py("cxy"), s("k"))
+    elseif selected == "RADIAL" or selected == "RADIAL_FISHEYE" then
+        return string.format("%s,%s,%s,%s,%s", s("f"), px("cxy"), py("cxy"), s("k1"), s("k2"))
+    elseif selected == "OPENCV" then
+        return string.format("%s,%s,%s,%s,%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"), s("k1"), s("k2"), s("p1"), s("p2"))
+    elseif selected == "OPENCV_FISHEYE" then
+        return string.format("%s,%s,%s,%s,%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"), s("k1"), s("k2"), s("k3"), s("k4"))
+    elseif selected == "FULL_OPENCV" then
+        return string.format("%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"), s("k1"), s("k2"), s("p1"), s("p2"), s("k3"), s("k4"), s("k5"), s("k6"))
+    elseif selected == "FOV" then
+        return string.format("%s,%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"), s("omega"))
+    elseif selected == "DIVISION" then
+        return string.format("%s,%s,%s,%s,%s", px("fxy"), py("fxy"), px("cxy"), py("cxy"), s("k"))
+    end
+    return ""
+end
+
+local function TxtImageToCamera(filepath)
+    local results = {}
+    local file = io.open(filepath, "r")
+    if not file then return nil end
+    
+    local line_idx = 0
+    for line in file:lines() do
+        if line:sub(1,1) ~= "#" and line:match("%S") then
+            line_idx = line_idx + 1
+            -- COLMAP écrit 2 lignes par image dans images.txt
+            if line_idx % 2 == 1 then
+                local parts = {}
+                for p in line:gmatch("%S+") do table.insert(parts, p) end
+                if #parts >= 10 then
+                    -- Quaternions et translation de COLMAP (World-to-Camera)
+                    local qw, qx, qy, qz = tonumber(parts[2]), tonumber(parts[3]), tonumber(parts[4]), tonumber(parts[5])
+                    local tx, ty, tz     = tonumber(parts[6]), tonumber(parts[7]), tonumber(parts[8])
+                    local name           = parts[10]
+                    local frame_num      = tonumber(name:match("_(%d+)")) or (tonumber(parts[1]) - 1)
+
+                    -- 1. Matrice de rotation 3x3
+                    local x2, y2, z2 = qx*qx, qy*qy, qz*qz
+                    local xy, xz, yz = qx*qy, qx*qz, qy*qz
+                    local wx, wy, wz = qw*qx, qw*qy, qw*qz
+
+                    local R00 = 1 - 2*(y2 + z2); local R01 = 2*(xy - wz); local R02 = 2*(xz + wy)
+                    local R10 = 2*(xy + wz);     local R11 = 1 - 2*(x2 + z2); local R12 = 2*(yz - wx)
+                    local R20 = 2*(xz - wy);     local R21 = 2*(yz + wx); local R22 = 1 - 2*(x2 + y2)
+
+                    -- 2. Centre de la caméra dans le monde (Position réelle)
+                    -- C = -R^T * T
+                    local cx = -(R00 * tx + R10 * ty + R20 * tz)
+                    local cy = -(R01 * tx + R11 * ty + R21 * tz)
+                    local cz = -(R02 * tx + R12 * ty + R22 * tz)
+
+                    -- 3. Conversion d'axes COLMAP (Y-down) vers Fusion (Y-up)
+                    -- On inverse Y et Z pour la position
+                    local finalX = cx
+                    local finalY = -cy
+                    local finalZ = -cz
+
+                    -- 4. Calcul des angles Euler (Ordre Fusion ZXY)
+                    -- Formule empirique stable pour ce pipeline COLMAP -> Fusion
+                    local rx = math.deg(math.atan2(R12, R22))
+                    local ry = math.deg(math.asin(-R02))
+                    local rz = math.deg(math.atan2(R01, R00))
+
+                    results[frame_num] = {
+                        name = name,
+                        tx = finalX,
+                        ty = finalY,
+                        tz = finalZ,
+                        rx =  rx,
+                        ry = -ry,
+                        rz = -rz
+                    }
+                end
+            end
+        end
+    end
+    file:close()
+    return results
+end
+
+local function TxtPoint3dExtractor(filepath, max_points, divide_factor)
+    local points = {}
+    local file = io.open(filepath, "r")
+    if not file then return nil end
+    
+    max_points = max_points or 10000
+    divide_factor = math.max(1, math.floor(tonumber(divide_factor) or 1))
+    local count = 0
+
+    for line in file:lines() do
+        -- On saute les commentaires (#) et les lignes vides
+        if line:sub(1,1) ~= "#" and line:match("%S") then
+            local parts = {}
+            for p in line:gmatch("%S+") do 
+                table.insert(parts, p) 
+            end
+            
+            -- Structure confirmée par ton fichier :
+            -- [1]=ID, [2]=X, [3]=Y, [4]=Z, [5]=R, [6]=G, [7]=B, [8]=ERROR...
+            if #parts >= 8 then
+                -- Sous-echantillonnage aleatoire:
+                -- divide_factor = 1 -> garde tout
+                -- divide_factor = 2 -> garde ~50%
+                -- divide_factor = 4 -> garde ~25%
+                if divide_factor > 1 and math.random(divide_factor) ~= 1 then
+                    goto continue_point_loop
+                end
+
+                local x = tonumber(parts[2])
+                local y = tonumber(parts[3])
+                local z = tonumber(parts[4])
+                
+                -- Normalisation des couleurs pour Fusion (0.0 à 1.0)
+                local r = tonumber(parts[5]) / 255
+                local g = tonumber(parts[6]) / 255
+                local b = tonumber(parts[7]) / 255
+
+                table.insert(points, {
+                    x = x,
+                    y = -y, -- Inversion Y (Y-up)
+                    z = -z, -- Inversion Z (Fusion profondeur)
+                    r = r, g = g, b = b
+                })
+                
+                count = count + 1
+                if count >= max_points then break end
+            end
+        end
+        ::continue_point_loop::
+    end
+    file:close()
+    return points
+end
+
+local function CamerasTxtToCameras(filepath)
+    local cameras = {}
+    local file = io.open(filepath, "r")
+    
+    if not file then 
+        print("Erreur : Impossible d'ouvrir le fichier.")
+        return nil 
+    end
+
+    for line in file:lines() do
+        -- On ignore les commentaires (#) et les lignes vides
+        if line:sub(1,1) ~= "#" and line:match("%S") then
+            local parts = {}
+            for p in line:gmatch("%S+") do 
+                table.insert(parts, p) 
+            end
+
+            if #parts >= 5 then
+                local cam_id = tonumber(parts[1])
+                local cam_data = {
+                    id     = cam_id,
+                    model  = parts[2],
+                    width  = tonumber(parts[3]),
+                    height = tonumber(parts[4]),
+                    params = {}
+                }
+
+                -- On récupère tous les paramètres restants (le nombre varie selon le modèle)
+                for i = 5, #parts do
+                    table.insert(cam_data.params, tonumber(parts[i]))
+                end
+
+                -- On stocke la caméra dans la table principale avec son ID comme clé
+                cameras[cam_id] = cam_data
+            end
+        end
+    end
+    
+    file:close()
+    return cameras
+end
+
+local function GetStereoWorkflowMode(time)
+    if not InStereoWorkflow then return 0 end
+    return math.floor(InStereoWorkflow:GetSource(time).Value + 0.5)
+end
+
+local function GetReferenceCameraFromWorkflow(time)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    if stereo_mode == 3 then return "camera1" end
+    if stereo_mode == 4 then return "camera2" end
+    if IC_NoRigReferenceCamera and IC_NoRigReferenceCamera:GetSource(time).Value > 0.5 then
+        return "camera2"
+    end
+    return "camera1"
+end
+
+local function RunAddSaver(self, time)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local path = tool.WorkingFolder[comp.CurrentTime]
+        local stereo_mode = %d
+        comp:StartUndo("Add Saver")
+        local flow = comp.CurrentFrame.FlowView
+        local x, y = flow:GetPos(tool)
+
+        local aces = comp:AddTool("AcesTransform")
+        flow:SetPos(aces, x, y+1)
+        aces.AcesVersion = "ACES_VERSION_2_0_0"
+        aces.OutputTransform200 = "ODT_REC709_100"
+
+    
+        if stereo_mode < 3 then
+            aces:ConnectInput("Input", tool)
+
+            local s = comp:AddTool("Saver")
+            flow:SetPos(s, x, y+2)
+            s:SetInput("Clip", path .. "Camera1/Camera1_.jpg")
+            s:ConnectInput("Input", aces)
+            s.Clip = path .. "/Camera1/Camera1_.jpg"
+            s.OutputFormat = "JpegFormat"
+            s["JpegFormat.Quality"] = 97
+        else
+            aces["ProcessLayers"] = ":All"
+            aces:ConnectInput("Input", tool)
+
+            local sl = comp:AddTool("Saver")
+            flow:SetPos(sl, x, y+2)
+            sl:ConnectInput("Input", aces)
+            sl.Clip = path .. "/Camera1/Camera1_.jpg"
+            sl.OutputFormat = "JpegFormat"
+            sl["JpegFormat.Quality"] = 97
+            sl.SaveLayers = "Left"
+
+            local sr = comp:AddTool("Saver")
+            flow:SetPos(sr, x, y+3)
+            sr:ConnectInput("Input", aces)
+            sr.Clip = path .. "/Camera2/Camera2_.jpg"
+            sr.OutputFormat = "JpegFormat"
+            sr["JpegFormat.Quality"] = 97
+            sr.SaveLayers = "Right"
+        end
+
+        comp:EndUndo(true)
+    ]], self.Name, stereo_mode))
+end
+
+local function RunAddMaskSaver(self, time)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local width_px, height_px
+    local img = InImage:GetSource(time)
+    if img then
+        width_px = img.Width
+        height_px = img.Height
+    end
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local path = tool.WorkingFolder[comp.CurrentTime]
+        local stereo_mode = %d
+        local w = %d
+        local h = %d
+
+        comp:StartUndo("Add Saver")
+        local flow = comp.CurrentFrame.FlowView
+        local x, y = flow:GetPos(tool)
+
+        if stereo_mode < 3 then
+            local WhiteBg = comp:AddTool("Background")
+            flow:SetPos(WhiteBg, x-1, y+1)
+            WhiteBg.Width = w
+            WhiteBg.Height = h
+            WhiteBg.TopLeftRed = 1
+            WhiteBg.TopLeftGreen = 1
+            WhiteBg.TopLeftBlue = 1
+            WhiteBg:ConnectInput("Input", tool)
+
+            local s = comp:AddTool("Saver")
+            flow:SetPos(s, x-1, y+2)
+            s:SetInput("Clip", path .. "MaskCamera1/Camera1_.jpg")
+            s:ConnectInput("Input", WhiteBg)
+            s.Clip = path .. "/MaskCamera1/Camera1_.jpg"
+            s.OutputFormat = "JpegFormat"
+            s["JpegFormat.Quality"] = 97
+            s:SetAttrs({TOOLS_Name = "MaskCamera1"})
+
+        else
+            local WhiteBgl = comp:AddTool("Background")
+            flow:SetPos(WhiteBgl, x-2, y+1)
+            WhiteBgl.Width = w
+            WhiteBgl.Height = h
+            WhiteBgl.TopLeftRed = 1
+            WhiteBgl.TopLeftGreen = 1
+            WhiteBgl.TopLeftBlue = 1
+            WhiteBgl:ConnectInput("Input", tool)
+
+            local sl = comp:AddTool("Saver")
+            flow:SetPos(sl, x-2, y+2)
+            sl:SetInput("Clip", path .. "/MaskCamera1/Camera1_.jpg")
+            sl:ConnectInput("Input", WhiteBgl)
+            sl.OutputFormat = "JpegFormat"
+            sl["JpegFormat.Quality"] = 97
+            sl:SetAttrs({TOOLS_Name = "MaskCamera1"})
+
+            local WhiteBgr = comp:AddTool("Background")
+            flow:SetPos(WhiteBgr, x-1, y+1)
+            WhiteBgr.Width = w
+            WhiteBgr.Height = h
+            WhiteBgr.TopLeftRed = 1
+            WhiteBgr.TopLeftGreen = 1
+            WhiteBgr.TopLeftBlue = 1
+            WhiteBgr:ConnectInput("Input", tool)
+
+            local sr = comp:AddTool("Saver")
+            flow:SetPos(sr, x-1, y+2)
+            sr:SetInput("Clip", path .. "/MaskCamera2/Camera2_.jpg")
+            sr:ConnectInput("Input", WhiteBgr)
+            sr.OutputFormat = "JpegFormat"
+            sr["JpegFormat.Quality"] = 97
+            sr:SetAttrs({TOOLS_Name = "MaskCamera2"})
+        end
+
+        comp:EndUndo(true)
+    ]], self.Name, stereo_mode, width_px, height_px))
+end
+
+local function RunFeatureExtractor(self, time)
+    local colmap_exe = get_colmap()
+    local selected = camera_models[math.floor(InCameraModel:GetSource(time).Value) + 1]
+    local enable_params = InEnableCameraParameters:GetSource(time).Value
+    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local max_features = math.floor(InMaxFeatureFeatureExtractor:GetSource(time).Value)
+    local max_resolution = math.floor(InMaxResolutionFeatureExtractor:GetSource(time).Value)
+    local arg_max_features = max_features > 0 and (' --SiftExtraction.max_num_features ' .. max_features) or ""
+    local arg_max_resolution = max_resolution > 0 and (' --FeatureExtraction.max_image_size ' .. max_resolution) or ""
+    local enable_mask = InEnableMask:GetSource(time).Value == 1
+
+    print(stereo)
+
+    local ps_left, ps_right = "", ""
+    if enable_params > 0.5 then
+        SaveCurrentView(time)
+        ps_left  = GetParamsStrFromStore(camera_storage["LEFT"],  time)
+        ps_right = GetParamsStrFromStore(camera_storage["RIGHT"], time)
+    end
+    local cam_params_left  = ps_left  ~= "" and (' --ImageReader.camera_params "' .. ps_left  .. '"') or ""
+    local cam_params_right = ps_right ~= "" and (' --ImageReader.camera_params "' .. ps_right .. '"') or ""
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+
+    if stereo == 3 or stereo == 4 then
+        local function has_jpg(dir)
+            local sep = package.config:sub(1,1)
+            local cmd = sep == "\\" 
+                and ('dir /b "' .. dir .. '*.jpg" 2>nul')
+                or  ('ls "' .. dir .. '"*.jpg 2>/dev/null | head -1')
+            local f = io.popen(cmd)
+            if not f then return false end
+            local result = f:read("*l")
+            f:close()
+            return result ~= nil and result ~= ""
+        end
+        if not has_jpg(path .. "camera1/") or not has_jpg(path .. "camera2/") then
+            stereo = 0
+            InStereoWorkflow:SetSource(Number(0), time)
+        end
+    end
+
+    os.execute('rm "' .. path .. 'database.db"')
+    print(stereo)
+
+    -- Génération du rig.json si stéréo
+    local rig_path = ""
+    if stereo == 3 or stereo == 4 then
+        local ref = GetReferenceCameraFromWorkflow(time)
+        local other = ref == "camera1" and "camera2" or "camera1"
+        local qw = InParam_rigqw:GetSource(time).Value
+        local qx = InParam_rigqx:GetSource(time).Value
+        local qy = InParam_rigqy:GetSource(time).Value
+        local qz = InParam_rigqz:GetSource(time).Value
+        local tx = InParam_rigtx:GetSource(time).Value
+        local ty = InParam_rigty:GetSource(time).Value
+        local tz = InParam_rigtz:GetSource(time).Value
+        local ref_prefix = ref == "camera1" and "Camera1_" or "Camera2_"
+        local other_prefix = other == "camera1" and "Camera1_" or "Camera2_"
+        local rig_json = string.format([[
+[
+  {
+    "cameras": [
+      {
+        "image_prefix": "%s",
+        "ref_sensor": true
+      },
+      {
+        "image_prefix": "%s",
+        "cam_from_rig_rotation": [%f, %f, %f, %f],
+        "cam_from_rig_translation": [%f, %f, %f]
+      }
+    ]
+  }
+]
+]], ref_prefix, other_prefix, qw, qx, qy, qz, tx, ty, tz)
+        local tmp = (os.getenv("TMPDIR") or "/tmp/"):gsub("/$", "") .. "/"
+        rig_path = tmp .. "colmap_rig.json"
+        local f = io.open(rig_path, "w")
+        if f then f:write(rig_json); f:close() end
+        print("[RIG] JSON contenu :\n" .. rig_json)
+    end
+    print(stereo)
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        path = path:gsub("\\", "/")
+        local stereo = %s
+        local selected = %q
+        local arg_max_features = %q
+        local arg_max_resolution = %q
+        local cam_params_left = %q
+        local cam_params_right = %q
+        local rig_path = %q
+        local enable_mask = %s
+
+        local quoted = colmap_path:find("/") and ('"' .. colmap_path .. '"') or colmap_path
+
+        local function run_extractor(image_path, cam_params_str, mask_path)
+            local mask_arg = (mask_path ~= nil and mask_path ~= "") 
+                and (' --ImageReader.camera_mask_path "' .. mask_path .. '"') 
+                or ""
+            print("MASK PATH: " .. (mask_path or "none"))
+            local cmd = quoted .. ' feature_extractor'
+                .. ' --database_path "' .. path .. 'database.db"'
+                .. ' --image_path "' .. image_path .. '"'
+                .. ' --ImageReader.single_camera 1'
+                .. arg_max_features
+                .. arg_max_resolution
+                .. ' --ImageReader.camera_model ' .. selected
+                .. cam_params_str
+                .. mask_arg
+                .. ' 2>&1'
+            print("CMD: " .. cmd)
+            local handle = io.popen(cmd)
+            if handle then
+                local line = handle:read("*l")
+                while line do print(line); io.flush(); line = handle:read("*l") end
+                handle:close()
+            end
+        end
+
+        if stereo == 3 or stereo == 4 then
+            print("=== Feature extraction LEFT ===")
+            run_extractor(path .. "Camera1", cam_params_left, enable_mask and (path .. "MaskCamera1/Camera1_0000.jpg") or nil)
+            print("=== Feature extraction RIGHT ===")
+            run_extractor(path .. "Camera2", cam_params_right, enable_mask and (path .. "MaskCamera2/Camera2_0000.jpg") or nil)
+            print("=== Rig Configurator ===")
+            local rig_cmd = quoted .. ' rig_configurator'
+                .. ' --database_path "' .. path .. 'database.db"'
+                .. ' --rig_config_path "' .. rig_path .. '"'
+                .. ' 2>&1'
+            print("CMD: " .. rig_cmd)
+            local rh = io.popen(rig_cmd)
+            if rh then
+                local line = rh:read("*l")
+                while line do print(line); io.flush(); line = rh:read("*l") end
+                rh:close()
+            end
+        else
+            run_extractor(path .. "Camera1", cam_params_left, enable_mask and (path .. "MaskCamera1/Camera1_0000.jpg") or nil)
+        end
+
+    ]], self.Name, colmap_exe, tostring(stereo), selected, arg_max_features, arg_max_resolution, cam_params_left, cam_params_right, rig_path, tostring(enable_mask)))
+end
+
+local function RunSequentialMatcher(self, time)
+    local colmap_exe = get_colmap()
+    local overlap = math.floor(InMaxSequentialOverlap:GetSource(time).Value)
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+
+    os.execute('"' .. colmap_exe .. '" database_cleaner --database_path "' .. path .. 'database.db" --type matches')
+    os.execute('"' .. colmap_exe .. '" database_cleaner --database_path "' .. path .. 'database.db" --type two_view_geometries')
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local overlap = %d
+
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        path = path:gsub("\\", "/")
+
+        local quoted = colmap_path:find("/") and ('"' .. colmap_path .. '"') or colmap_path
+    
+        local cmd = quoted .. ' sequential_matcher'
+            .. ' --database_path "' .. path .. 'database.db"'
+            .. ' --SequentialMatching.overlap ' .. overlap
+            .. ' 2>&1'
+
+        print("CMD: " .. cmd)
+
+        local handle = io.popen(cmd)
+        if handle then
+            local line = handle:read("*l")
+            while line do
+                print(line)
+                io.flush()
+                line = handle:read("*l")
+            end
+            handle:close()
+        end
+    ]], self.Name, colmap_exe, overlap))
+end
+
+local function RunTransitiveMatcher(self, time)
+    local colmap_exe = get_colmap()
+    local iterations = math.floor(InTransitiveiterations:GetSource(time).Value)
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local iterations = %d
+
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        path = path:gsub("\\", "/")
+
+        local quoted = colmap_path:find("/") and ('"' .. colmap_path .. '"') or colmap_path
+
+        local cmd = quoted .. ' transitive_matcher'
+            .. ' --database_path "' .. path .. 'database.db"'
+            .. ' --TransitiveMatching.num_iterations ' .. iterations
+            .. ' --FeatureMatching.use_gpu 1'
+            .. ' 2>&1'
+
+        print("CMD: " .. cmd)
+
+        local handle = io.popen(cmd)
+        if handle then
+            local line = handle:read("*l")
+            while line do
+                print(line)
+                io.flush()
+                line = handle:read("*l")
+            end
+            handle:close()
+        end
+    ]], self.Name, colmap_exe, iterations))
+end
+
+local function RunMapper(self, time)
+    local colmap_exe = get_colmap()
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+
+    os.execute('rm -rf "' .. path .. 'sparse"')
+    os.execute('mkdir -p "' .. path .. 'sparse"')
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        
+        -- Nettoyage des slashs pour Windows/Mac
+        path = path:gsub("\\", "/"):gsub("/$", "") .. "/"
+        
+        -- Gestion cross-platform du dossier (mkdir -p ne marche pas nativement sur Windows)
+        if package.config:sub(1,1) == "\\" then
+            os.execute('if not exist "' .. path .. 'sparse" mkdir "' .. path .. 'sparse"')
+        else
+            os.execute('mkdir -p "' .. path .. 'sparse"')
+        end
+        
+        -- Construction de la commande avec options de tolérance pour le Mapper
+        -- Ces options aident quand Colmap a du mal à trouver la première paire d'images
+        local cmd = '"' .. colmap_path .. '" mapper'
+            .. ' --database_path "' .. path .. 'database.db"'
+            .. ' --image_path "' .. path .. 'camera1"'
+            .. ' --output_path "' .. path .. 'sparse"'
+            .. ' --Mapper.init_min_tri_angle 2'       -- Plus tolérant sur l'angle initial
+            .. ' --Mapper.min_model_size 5'          -- Accepte des petits nuages de points
+            .. ' --Mapper.init_max_forward_motion 0.99'
+            .. ' 2>&1'
+        
+        print("CMD: " .. cmd)
+        
+        local handle = io.popen(cmd)
+        if handle then
+            local line = handle:read("*l")
+            while line do
+                print(line)
+                io.flush()
+                line = handle:read("*l")
+            end
+            handle:close()
+        end
+    ]], self.Name, colmap_exe))
+end
+
+local function RunGlobalMapper(self, time)
+    local colmap_exe = get_colmap()
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+
+    os.execute('rm -rf "' .. path .. 'sparse"')
+    os.execute('mkdir -p "' .. path .. 'sparse"')
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        path = path:gsub("\\", "/")
+        
+        os.execute('mkdir -p "' .. path .. 'sparse"')
+        
+        local quoted = colmap_path:find("/") and ('"' .. colmap_path .. '"') or colmap_path
+        local cmd = quoted .. ' global_mapper'
+            .. ' --database_path "' .. path .. 'database.db"'
+            .. ' --image_path "' .. path .. 'camera1"'
+            .. ' --output_path "' .. path .. 'sparse"'
+            .. ' --GlobalMapper.gp_use_gpu 1'
+            .. ' --GlobalMapper.ba_ceres_use_gpu 1'
+            .. ' 2>&1'
+        
+        print("CMD: " .. cmd)
+        local handle = io.popen(cmd)
+        if handle then
+            local line = handle:read("*l")
+            while line do
+                print(line)
+                io.flush()
+                line = handle:read("*l")
+            end
+            handle:close()
+        end
+    ]], self.Name, colmap_exe))
+end
+
+local function RunModelOrientationAligner(self, time)
+    local colmap_exe = get_colmap()
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+    local method = "MANHATTAN-WORLD"
+    local max_image_size = 256
+
+    self.Comp:Execute(string.format([[
+        local tool = comp:FindTool(%q)
+        local colmap_path = %q
+        local method = %q
+        local max_image_size = %d
+
+        local rawPath = tool.WorkingFolder[comp.CurrentTime]
+        local path = comp:MapPath(rawPath)
+        path = path:gsub("\\", "/")
+
+        local quoted = colmap_path:find("/") and ('"' .. colmap_path .. '"') or colmap_path
+
+        local cmd = quoted .. ' model_orientation_aligner'
+            .. ' --input_path "'  .. path .. 'sparse/0"'
+            .. ' --output_path "' .. path .. 'sparse/0"'
+            .. ' --image_path "'  .. path .. 'Camera1"'
+            .. ' --method ' .. method
+            .. ' --max_image_size ' .. max_image_size
+            .. ' 2>&1'
+
+        print("CMD: " .. cmd)
+
+        local handle = io.popen(cmd)
+        if handle then
+            local line = handle:read("*l")
+            while line do print(line); io.flush(); line = handle:read("*l") end
+            handle:close()
+        end
+    ]], self.Name, colmap_exe, method, max_image_size))
+end
+
+local function RunImportePlanarCamera(self, time)
+    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local colmap_exe = get_colmap()
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+    local sparse_idx = 0
+
+    -- 1. CONVERSION BIN -> TXT
+    self.Comp:Execute(string.format([[
+        local path = %q
+        local colmap_path = %q
+        local sparse_idx = %d
+        local model_path = path .. "sparse/" .. sparse_idx
+        if io.open(model_path .. "/cameras.bin", "rb") then
+            os.execute('"' .. colmap_path .. '" model_converter --input_path "' .. model_path .. '" --output_path "' .. model_path .. '" --output_type TXT 2>&1')
+        end
+    ]], path, colmap_exe, sparse_idx))
+
+    -- 2. LECTURE
+    local images_path = path .. "sparse/" .. sparse_idx .. "/images.txt"
+    local all_data = nil
+    local f = io.open(images_path, "r")
+    if f then
+        f:close()
+        all_data = TxtImageToCamera(images_path)
+    end
+
+    if all_data then
+        -- 3. BAKE via BezierSpline (Méthode 1)
+        local ch = {
+            "Transform3DOp.Translate.X","Transform3DOp.Translate.Y","Transform3DOp.Translate.Z",
+            "Transform3DOp.Rotate.X","Transform3DOp.Rotate.Y","Transform3DOp.Rotate.Z"
+        }
+        local kf = {{},{},{},{},{},{}}
+        for frame_num, d in pairs(all_data) do
+            kf[1][frame_num] = d.tx
+            kf[2][frame_num] = d.ty
+            kf[3][frame_num] = d.tz
+            kf[4][frame_num] = d.rx
+            kf[5][frame_num] = d.ry
+            kf[6][frame_num] = d.rz
+        end
+
+        local s = {}
+        table.insert(s, "comp:StartUndo('Import Colmap Camera')")
+        table.insert(s, string.format([[
+            local tool = comp:FindTool("%s")
+            local flow = comp.CurrentFrame.FlowView
+            local x, y = flow:GetPos(tool)
+        ]], self.Name))
+        table.insert(s, "local cam = comp:AddTool('Camera3D')")
+        table.insert(s, "flow:SetPos(cam, x+1, y)")
+        table.insert(s, "cam:SetAttrs({ TOOLS_Name = 'Camera3D' })")
+        for j = 1, 6 do
+            table.insert(s, string.format("local sp%d = comp:AddTool('BezierSpline')", j))
+            table.insert(s, string.format("cam['%s']:ConnectTo(sp%d.Value)", ch[j], j))
+        end
+        for j = 1, 6 do
+            local parts = {}
+            for f, v in pairs(kf[j]) do
+                table.insert(parts, string.format("[%d]=%f", f, v))
+            end
+            table.insert(s, string.format("sp%d:SetKeyFrames({%s})", j, table.concat(parts, ",")))
+        end
+        table.insert(s, "comp:EndUndo(true)")
+
+        self.Comp:Execute(table.concat(s, "\n"))
+        print("[COLMAP] Import done.")
+    else
+        print("[COLMAP] Aucune donnée trouvée.")
+    end
+end
+
+local function RunImporteSphericalCamera(self, time)
+    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local colmap_exe = get_colmap()
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+    local sparse_idx = 0
+
+    -- 1. CONVERSION BIN -> TXT
+    self.Comp:Execute(string.format([[
+        local path = %q
+        local colmap_path = %q
+        local sparse_idx = %d
+        local model_path = path .. "sparse/" .. sparse_idx
+        if io.open(model_path .. "/cameras.bin", "rb") then
+            os.execute('"' .. colmap_path .. '" model_converter --input_path "' .. model_path .. '" --output_path "' .. model_path .. '" --output_type TXT 2>&1')
+        end
+    ]], path, colmap_exe, sparse_idx))
+
+    -- 2. LECTURE
+    local images_path = path .. "sparse/" .. sparse_idx .. "/images.txt"
+    local all_data = nil
+    local f = io.open(images_path, "r")
+    if f then
+        f:close()
+        all_data = TxtImageToCamera(images_path)
+    end
+
+    if all_data then
+        -- 3. BAKE via BezierSpline (Méthode 1)
+        local ch = {
+            "Transform3DOp.Translate.X","Transform3DOp.Translate.Y","Transform3DOp.Translate.Z",
+            "Transform3DOp.Rotate.X","Transform3DOp.Rotate.Y","Transform3DOp.Rotate.Z"
+        }
+        local kf = {{},{},{},{},{},{}}
+        for frame_num, d in pairs(all_data) do
+            kf[1][frame_num] = d.tx
+            kf[2][frame_num] = d.ty
+            kf[3][frame_num] = d.tz
+            kf[4][frame_num] = d.rx
+            kf[5][frame_num] = d.ry
+            kf[6][frame_num] = d.rz
+        end
+
+        local s = {}
+        table.insert(s, "comp:StartUndo('Import Colmap Camera')")
+        table.insert(s, string.format([[
+            local tool = comp:FindTool("%s")
+            local flow = comp.CurrentFrame.FlowView
+            local x, y = flow:GetPos(tool)
+        ]], self.Name))
+        table.insert(s, "local cam = comp:AddTool('SphericalCamera3D')")
+        table.insert(s, "flow:SetPos(cam, x+1, y)")
+        table.insert(s, "cam:SetAttrs({ TOOLS_Name = 'SphericalCamera3D' })")
+        for j = 1, 6 do
+            table.insert(s, string.format("local sp%d = comp:AddTool('BezierSpline')", j))
+            table.insert(s, string.format("cam['%s']:ConnectTo(sp%d.Value)", ch[j], j))
+        end
+        for j = 1, 6 do
+            local parts = {}
+            for f, v in pairs(kf[j]) do
+                table.insert(parts, string.format("[%d]=%f", f, v))
+            end
+            table.insert(s, string.format("sp%d:SetKeyFrames({%s})", j, table.concat(parts, ",")))
+        end
+        table.insert(s, "comp:EndUndo(true)")
+
+        self.Comp:Execute(table.concat(s, "\n"))
+        print("[COLMAP] Import done.")
+    else
+        print("[COLMAP] Aucune donnée trouvée.")
+    end
+end
+
+local function RunImportPointCloud(self, time)
+    local rawPath = InFilename:GetSource(time).Value
+    local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
+    local points_path = path .. "sparse/0/points3D.txt"
+    local max_points = InPointCloudMaxImport
+        and math.max(1, math.floor(InPointCloudMaxImport:GetSource(time).Value))
+        or 500000
+    local divide_factor = InPointCloudDivide
+        and math.max(1, math.floor(InPointCloudDivide:GetSource(time).Value))
+        or 1
+    local seed = os.time() + math.floor((time or 0) * 1000)
+    math.randomseed(seed)
+    local cloud = TxtPoint3dExtractor(points_path, max_points, divide_factor)
+
+    if cloud and #cloud > 0 then
+        -- Methode KartaVR: generation d'un .setting temporaire puis AddSetting.
+        local pos_parts = {}
+        for i, p in ipairs(cloud) do
+            table.insert(pos_parts, string.format(
+                '[%d] = { %f, %f, %f, "auto_%d", "C", %f, %f, %f, 1 },',
+                i - 1, p.x, p.y, p.z, i, p.r, p.g, p.b
+            ))
+        end
+
+        local setting = {}
+        table.insert(setting, "{")
+        table.insert(setting, "\tTools = ordered() {")
+        table.insert(setting, "\t\tPointCloud3D = PointCloud3D {")
+        table.insert(setting, "\t\t\tCtrlWZoom = false,")
+        table.insert(setting, "\t\t\tInputs = {")
+        table.insert(setting, "\t\t\t\tUsePerPointColors = Input { Value = 1, },")
+        table.insert(setting, "\t\t\t},")
+        table.insert(setting, "\t\t\tPositions = {")
+        table.insert(setting, "\t\t\t\tVersion = 2,")
+        table.insert(setting, table.concat(pos_parts, "\n"))
+        table.insert(setting, "\t\t\t}")
+        table.insert(setting, "\t\t}")
+        table.insert(setting, "\t}")
+        table.insert(setting, "}")
+        local setting_str = table.concat(setting, "\n")
+
+        local tempDir = self.Comp:MapPath("Temp:\\ColmapIntegration\\")
+        os.execute('mkdir "' .. tempDir .. '"')
+        local settingFile = tempDir .. "colmap_pointcloud_" .. tostring(os.time()) .. ".setting"
+        local outFile, err = io.open(settingFile, "w")
+        if not outFile then
+            print("[COLMAP] Erreur ecriture setting: " .. tostring(err))
+            return
+        end
+        outFile:write(setting_str)
+        outFile:write("\n")
+        outFile:close()
+
+        -- Selon le contexte (Fuse/Script), QueueAction peut etre absent.
+        local ok = false
+        if self.Comp and self.Comp.DoAction then
+            ok = pcall(function()
+                self.Comp:DoAction("AddSetting", { filename = settingFile })
+            end)
+        end
+        if not ok then
+            ok = pcall(function()
+                self.Comp:Execute(string.format(
+                    "comp:DoAction('AddSetting', { filename = %q })",
+                    settingFile
+                ))
+            end)
+        end
+        if ok then
+            print(string.format("[COLMAP] %d points injectes via setting (divide=%d, max=%d).", #cloud, divide_factor, max_points))
+        else
+            print("[COLMAP] Erreur: impossible d'ajouter le setting (AddSetting).")
+        end
+    else
+        print("[COLMAP] Erreur : Impossible de lire points3D.txt")
+    end
+end
+
+function UpdateCameraUI(model)
+
+    for _, inp in pairs(camera_params) do
+        inp:SetAttrs({IC_Visible=false})
+    end
+
+    if model and camera_model_visibility[model] then
+        for _, inp in ipairs(camera_model_visibility[model]) do
+            inp:SetAttrs({IC_Visible=true})
+        end
+    end
+
+end
+
+function SaveCurrentView(time)
+
+    local store = camera_storage[current_view]
+
+    for name, inp in pairs(camera_params) do
+
+        local val = inp:GetSource(time)
+
+        if val.X then
+            store[name] = {val.X, val.Y}
+        else
+            store[name] = val.Value
+        end
+
+    end
+
+end
+
+function LoadView(view)
+    local store = camera_storage[view]
+
+    for name, inp in pairs(camera_params) do
+        if inp then
+            local v = store[name]
+
+            if v then
+                if type(v) == "table" then
+                    inp:SetSource(Point(v[1], v[2]), 0)
+                else
+                    inp:SetSource(Number(v), 0)
+                end
+            else
+                local meta = nil
+                if inp.GetAttrs then
+                    meta = inp:GetAttrs()
+                end
+
+                if meta and meta.INP_DefaultX then
+                    inp:SetSource(Point(meta.INP_DefaultX, meta.INP_DefaultY or 0), 0)
+                elseif meta and meta.INP_Default ~= nil then
+                    inp:SetSource(Number(meta.INP_Default), 0)
+                end
+            end
+        end
+    end
+end
+
+local function PrintTable(t, indent)
+
+    indent = indent or ""
+
+    for k,v in pairs(t) do
+        if type(v) == "table" then
+            print(indent .. k .. " :")
+            PrintTable(v, indent.."  ")
+        else
+            print(indent .. k .. " = " .. tostring(v))
+        end
+    end
+
+end
+
+
+
+FuRegisterClass("test1", CT_Tool, {
+    REGS_Name             = "Colmap Tracker",
+    REGS_Category         = "Tracking",
+    REGS_OpIconString     = "Col",
+    REGS_OpDescription    = "Implementation of Colmap for 3d tracking in fusion",
+    REG_Fuse_NoEdit       = false,
+    REG_Fuse_NoReload     = false,
+    REG_Version           = 0.1,
+})
+
+function Create()
+    self:BeginControlNest("Notice d'information ", "InfoNest", false, {})
+        Info = self:AddInput(info, "info", {
+            LINKID_DataType    = "Text",
+            INPID_InputControl = "LabelControl",
+            INP_External       = false,
+            INP_Passive        = true,
+            LBLC_MultiLine     = true,
+            IC_NoLabel         = true,
+            IC_NoReset         = true,
+            LBLC_LabelColor    = 1,
+        })
+    self:EndControlNest()
+
+
+    self:BeginControlNest("Metadata", "MetaNest", true)
+        InFilename = self:AddInput(tr("Working Folder"), "WorkingFolder", {
+            LINKID_DataType     = "Text",
+            INPID_InputControl  = "FileControl",
+            INP_DoNotifyChanged = true,
+            INP_External = false,
+        })
+        InEnableMask = self:AddInput("Enable Mask", "EnableMask", { 
+			LINKID_DataType = "Number",
+			INPID_InputControl = "CheckboxControl",
+			INP_Integer = true,
+			INP_Default = 0,
+            INP_External = false,
+			})	
+        InButtonAddSaver = self:AddInput("Add Saver", "AddSaver", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InParam_Sensorsizemm = self:AddInput("Sensor size (mm)", "Sensor size", {
+			LINKID_DataType      = "Point",
+			INPID_InputControl   = "OffsetControl",
+			INP_DefaultX         = 0.0,
+			INP_DefaultY         = 0.0,
+            INP_External = false,
+			})
+    self:EndControlNest()
+
+
+    self:BeginControlNest("Camera Setup", "CameraSetup", true)
+        InStereoWorkflow = self:AddInput("Stereo Workflow", "StereWorkflow", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "ComboControl",
+            INP_Default = 0.0,
+            INP_Integer = true,
+            INP_DoNotifyChanged = true,
+            INP_External = false,
+            { CCS_AddString = "MONO" },
+            { CCS_AddString = "ONE EYE LEFT AS REFERENCE SIDE" },
+            { CCS_AddString = "ONE EYE RIGHT AS REFERENCE SIDE" },
+            { CCS_AddString = "BOTH EYES WITH LEFT AS REFERENCE SIDE" },
+            { CCS_AddString = "BOTH EYES WITH RIGHT AS REFERENCE SIDE" },
+        })
+        InEnableCameraParameters = self:AddInput("Enable Camera Parameters", "EnableCameraParameters", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "CheckboxControl",
+			INP_Integer = true,
+			INP_Default = 0,
+            INP_External = false,
+            INP_DoNotifyChanged = true,
+		})
+        InCameraModel = self:AddInput("Camera Model", "CameraModel", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "ComboControl",
+            INP_Default = 3.0,
+            INP_Integer = true,
+            INP_DoNotifyChanged = true,
+            INP_External = false,
+            { CCS_AddString = "SIMPLE_PINHOLE" },
+            { CCS_AddString = "PINHOLE" },
+            { CCS_AddString = "SIMPLE_RADIAL" },
+            { CCS_AddString = "RADIAL" },
+            { CCS_AddString = "OPENCV" },
+            { CCS_AddString = "OPENCV_FISHEYE" },
+            { CCS_AddString = "FULL_OPENCV" },
+            { CCS_AddString = "FOV" },
+            { CCS_AddString = "SIMPLE_RADIAL_FISHEYE" },
+            { CCS_AddString = "RADIAL_FISHEYE" },
+            { CCS_AddString = "THIN_PRISM_FISHEYE" },
+            { CCS_AddString = "RAD_TAN_THIN_PRISM_FISHEYE" },
+            { CCS_AddString = "SIMPLE_DIVISION" },
+            { CCS_AddString = "DIVISION" },
+            { CCS_AddString = "SIMPLE_FISHEYE" },
+            { CCS_AddString = "FISHEYE" },
+        })
+        InViewSelection = self:AddInput("View Selection", "ViewSelection", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "ComboControl",
+            INP_Default = 0.0,
+            INP_Integer = true,
+            INP_DoNotifyChanged = true,
+            INP_External = false,
+            { CCS_AddString = "LEFT" },
+            { CCS_AddString = "RIGHT" },
+        })
+        InParam_f = self:AddInput("Focale (px)", "Param_f", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 20000,
+			INP_MinScale = 0.0,
+			INP_Default = 2000,
+            INP_External = false,
+		})
+        InParam_fxy = self:AddInput("Focale (px)", "Param_fxy", {
+			LINKID_DataType      = "Point",
+			INPID_InputControl   = "OffsetControl",
+			INP_DefaultX         = 2000.0,
+			INP_DefaultY         = 2000.0,
+            INP_External = false,
+			})
+        InParam_cxy = self:AddInput("Center (px)", "Param_cxy", {
+			LINKID_DataType      = "Point",
+			INPID_InputControl   = "OffsetControl",
+			INP_DefaultX         = 0.0,
+			INP_DefaultY         = 0.0,
+            INP_External = false,
+			})
+        InParam_k = self:AddInput("k", "Param_k", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k0 = self:AddInput("k0", "Param_k0", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k1 = self:AddInput("k1", "Param_k1", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k2 = self:AddInput("k2", "Param_k2", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k3 = self:AddInput("k3", "Param_k3", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k4 = self:AddInput("k4", "Param_k4", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k5 = self:AddInput("k5", "Param_k5", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_k6 = self:AddInput("k6", "Param_k6", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 1.0,
+			INP_MinScale = -1.0,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_p0 = self:AddInput("p0", "Param_p0", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.2,
+			INP_MinScale = -0.2,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_p1 = self:AddInput("p1", "Param_p1", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.2,
+			INP_MinScale = -0.2,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_p2 = self:AddInput("p2", "Param_p2", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.2,
+			INP_MinScale = -0.2,
+			INP_Default = 0.0,
+            IC_Precision = 5,
+            INP_External = false,
+		})
+        InParam_omega = self:AddInput("ω", "Param_pomega", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 2.0,
+			INP_MinScale = 0.0,
+			INP_Default = 0.0,
+            INP_External = false,
+		})
+        InParam_sxy1 = self:AddInput("sxy1", "Param_sxy1", {
+			LINKID_DataType = "Point",
+			INPID_InputControl = "OffsetControl",
+			INP_DefaultX = 0.0,
+			INP_DefaultY = 0.0,
+            INP_External = false,
+			})
+        InParam_s0 = self:AddInput("s0", "Param_s0", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.1,
+			INP_MinScale = -0.1,
+			INP_Default = 0.0,
+            INP_External = false,
+		})
+        InParam_s1 = self:AddInput("s1", "Param_s1", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.1,
+			INP_MinScale = -0.1,
+			INP_Default = 0.0,
+            INP_External = false,
+		})
+        InParam_s2 = self:AddInput("s2", "Param_s2", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.1,
+			INP_MinScale = -0.1,
+			INP_Default = 0.0,
+            INP_External = false,
+		})
+        InParam_s3 = self:AddInput("s3", "Param_s3", {
+			LINKID_DataType = "Number",
+			INPID_InputControl = "SliderControl",
+			INP_MaxScale = 0.1,
+			INP_MinScale = -0.1,
+			INP_Default = 0.0,
+            INP_External = false,
+		})
+        InButtonSetParametersfromMetaData = self:AddInput("Set Camera Parameters from MetaData", "SetParametersfromMetaData", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+    self:EndControlNest()
+
+
+    InNestRigSetup = self:BeginControlNest("Rig Setup", "RigSetup", true)
+        IC_NoRigReferenceCamera = self:AddInput("Rig Reference Camera", "RigReferenceCamera", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "ComboControl",
+            INP_Default = 0.0,
+            INP_Integer = true,
+            INP_DoNotifyChanged = true,
+            INP_External = false,
+            { CCS_AddString = "LEFT" },
+            { CCS_AddString = "RIGHT" },
+        })
+        InParam_rigqw = self:AddInput("rigqw", "Param_rigqw", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 1.0,
+            INP_MinScale = -1.0,
+            INP_Default = 1.0,
+            IC_Precision = 6,
+            INP_External = false,
+        })
+        InParam_rigqx = self:AddInput("rigqx", "Param_rigqx", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 1.0,
+            INP_MinScale = -1.0,
+            INP_Default = 0.0,
+            IC_Precision = 6,
+            INP_External = false,
+        })
+        InParam_rigqy = self:AddInput("rigqy", "Param_rigqy", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 1.0,
+            INP_MinScale = -1.0,
+            INP_Default = 0.0,
+            IC_Precision = 6,
+            INP_External = false,
+        })
+        InParam_rigqz = self:AddInput("rigqz", "Param_rigqz", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 1.0,
+            INP_MinScale = -1.0,
+            INP_Default = 0.0,
+            IC_Precision = 6,
+            INP_External = false,
+        })
+        InParam_rigtx = self:AddInput("rigtx", "Param_rigtx", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 200.0,
+            INP_MinScale = -200.0,
+            INP_Default = 0.0,
+            IC_Precision = 3,
+            INP_External = false,
+            LINKS_Description = "Convention signe: ref LEFT => TX positif vers RIGHT."
+        })
+        InParam_rigty = self:AddInput("rigty", "Param_rigty", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 200.0,
+            INP_MinScale = -200.0,
+            INP_Default = 0.0,
+            IC_Precision = 3,
+            INP_External = false,
+        })
+        InParam_rigtz = self:AddInput("rigtz", "Param_rigtz", {
+            LINKID_DataType = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MaxScale = 200.0,
+            INP_MinScale = -200.0,
+            INP_Default = 0.0,
+            IC_Precision = 3,
+            INP_External = false,
+        })
+        InButtonSetRigParametersfromMetaData = self:AddInput("Set Rig Parameters from MetaData", "SetRigParametersfromMetaData", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+    self:EndControlNest()
+
+
+    self:BeginControlNest("ColMap Core", "ColMapCore", true)
+        InMaxFeatureFeatureExtractor = self:AddInput("Max Features", "MaxFeatureFeatureExtractor", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 1000,
+            INP_MaxScale       = 32768,
+            INP_Default        = 8192,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InMaxResolutionFeatureExtractor = self:AddInput("Max Resolution", "MaxResolutionFeatureExtractor", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 512,
+            INP_MaxScale       = 8192,
+            INP_Default        = 2048,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InButtonFeatureExtractor = self:AddInput("1: Feature Extractor", "FeatureExtractor", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InMaxSequentialOverlap = self:AddInput("Sequential Overlap", "SequentialOverlap", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 0,
+            INP_MaxScale       = 50,
+            INP_Default        = 15,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InButtonSequentialMatcher = self:AddInput("2: Sequential Matcher", "SequentialeMatcher", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InTransitiveiterations = self:AddInput("Transitive Itérations", "Transitiveiterations", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 1,
+            INP_MaxScale       = 10,
+            INP_Default        = 3,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InButtonTransitiveMatcher = self:AddInput("2: Transitive Matcher", "TransitiveMatcher", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InButtonMapper = self:AddInput("3: Mapper", "Mapper", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InButtonGlobalMapper = self:AddInput("3: Global Mapper", "GlobalMapper", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InModelOrientationAligner = self:AddInput("3: Model Orientation Aligner", "ModelOrientationAligner", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+    self:EndControlNest()
+
+    
+    self:BeginControlNest("Importation", "Importation", true)
+        InButtonImporteCamera = self:AddInput("4: Import track in fusion", "ImporteInFusion", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+        InPointCloudMaxImport = self:AddInput("Point Cloud Max Import", "PointCloudMaxImport", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 1000,
+            INP_MaxScale       = 5000000,
+            INP_Default        = 500000,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InPointCloudDivide = self:AddInput("Point Cloud Divide", "PointCloudDivide", {
+            LINKID_DataType    = "Number",
+            INPID_InputControl = "SliderControl",
+            INP_MinScale       = 1,
+            INP_MaxScale       = 32,
+            INP_Default        = 1,
+            INP_Integer        = true,
+            INP_External       = false,
+        })
+        InButtonImporteImportPointCloud = self:AddInput("4: Import Point Cloud", "ImportPointCloud", {
+            LINKID_DataType     = "Number",
+            INPID_InputControl  = "ButtonControl",
+            INP_DoNotifyChanged = true,
+        })
+    self:EndControlNest()
+
+
+    InImage = self:AddInput("Background", "Background", {
+        LINKID_DataType = "Image",
+        LINK_Main       = 1,
+    })
+
+    OutImage = self:AddOutput("Output", "Output", {
+        LINKID_DataType = "Image",
+        LINK_Main       = 1,
+    })
+
+    camera_params = {
+        f = InParam_f,
+        fxy = InParam_fxy,
+        cxy = InParam_cxy,
+        k = InParam_k,
+        k0 = InParam_k0,
+        k1 = InParam_k1,
+        k2 = InParam_k2,
+        k3 = InParam_k3,
+        k4 = InParam_k4,
+        k5 = InParam_k5,
+        k6 = InParam_k6,
+        p0 = InParam_p0,
+        p1 = InParam_p1,
+        p2 = InParam_p2,
+        omega = InParam_omega,
+        sxy1 = InParam_sxy1,
+        s0 = InParam_s0,
+        s1 = InParam_s1,
+        s2 = InParam_s2,
+        s3 = InParam_s3
+    }
+
+    camera_model_visibility = {
+
+        SIMPLE_PINHOLE = {
+            camera_params.f,
+            camera_params.cxy
+        },
+
+        PINHOLE = {
+            camera_params.fxy,
+            camera_params.cxy
+        },
+
+        SIMPLE_RADIAL = {
+            camera_params.f,
+            camera_params.cxy,
+            camera_params.k
+        },
+
+        RADIAL = {
+            camera_params.f,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2
+        },
+
+        OPENCV = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2,
+            camera_params.p1,
+            camera_params.p2
+        },
+
+        OPENCV_FISHEYE = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2,
+            camera_params.k3,
+            camera_params.k4
+        },
+
+        FULL_OPENCV = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2,
+            camera_params.p1,
+            camera_params.p2,
+            camera_params.k3,
+            camera_params.k4,
+            camera_params.k5,
+            camera_params.k6
+        },
+
+        FOV = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.omega
+        },
+
+        SIMPLE_RADIAL_FISHEYE = {
+            camera_params.f,
+            camera_params.cxy,
+            camera_params.k
+        },
+
+        RADIAL_FISHEYE = {
+            camera_params.f,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2
+        },
+
+        THIN_PRISM_FISHEYE = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k1,
+            camera_params.k2,
+            camera_params.p0,
+            camera_params.p1,
+            camera_params.k3,
+            camera_params.k4,
+            camera_params.sxy1
+        },
+
+        RAD_TAN_THIN_PRISM_FISHEYE = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k0,
+            camera_params.k1,
+            camera_params.k2,
+            camera_params.k3,
+            camera_params.k4,
+            camera_params.k5,
+            camera_params.p0,
+            camera_params.p1,
+            camera_params.s0,
+            camera_params.s1,
+            camera_params.s2,
+            camera_params.s3
+        },
+
+        DIVISION = {
+            camera_params.fxy,
+            camera_params.cxy,
+            camera_params.k
+        },
+
+        SIMPLE_FISHEYE = {
+            camera_params.f,
+            camera_params.cxy
+        },
+
+        FISHEYE = {
+            camera_params.fxy,
+            camera_params.cxy
+        }
+
+    }
+
+    camera_storage = {
+        LEFT = {},
+        RIGHT = {}
+    }
+
+    current_view = "LEFT"
+
+    UpdateCameraUI(nil)
+end
+
+function OnAddToFlow()
+    InFilename:SetSource(Text("Comp:/Colmap_Database_Folders"), 0, 0)
+end
+
+function NotifyChanged(inp, param, time)
+
+
+    local width_px, height_px
+    local img = InImage:GetSource(time)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    if img then
+        width_px = img.Width
+        height_px = img.Height
+    end
+
+    local function is_camera_param(inp)
+        for _, p in pairs(camera_params) do
+            if inp == p then return true end
+        end
+        return false
+    end
+
+    if inp == InEnableCameraParameters or inp == InStereoWorkflow then
+        if InEnableCameraParameters:GetSource(time).Value > 0 and stereo_mode > 2 then
+            InViewSelection:SetAttrs({IC_Visible=true})
+        else
+            InViewSelection:SetAttrs({IC_Visible=false})
+        end
+    end
+
+    -- Enable/Disable the rig setup and the view selection
+    if inp == InStereoWorkflow then
+        if stereo_mode > 0 then
+            InNestRigSetup:SetAttrs({IC_Visible=true})
+            InParam_rigqw:SetAttrs({IC_Visible=true})
+            InParam_rigqx:SetAttrs({IC_Visible=true})
+            InParam_rigqy:SetAttrs({IC_Visible=true})
+            InParam_rigqz:SetAttrs({IC_Visible=true})
+            InParam_rigtx:SetAttrs({IC_Visible=true})
+            InParam_rigty:SetAttrs({IC_Visible=true})
+            InParam_rigtz:SetAttrs({IC_Visible=true})
+            InButtonSetRigParametersfromMetaData:SetAttrs({IC_Visible=true})
+            IC_NoRigReferenceCamera:SetAttrs({IC_Visible=GetStereoWorkflowMode(time) == 1})
+        else
+            InNestRigSetup:SetAttrs({IC_Visible=false})
+            InParam_rigqw:SetAttrs({IC_Visible=false})
+            InParam_rigqx:SetAttrs({IC_Visible=false})
+            InParam_rigqy:SetAttrs({IC_Visible=false})
+            InParam_rigqz:SetAttrs({IC_Visible=false})
+            InParam_rigtx:SetAttrs({IC_Visible=false})
+            InParam_rigty:SetAttrs({IC_Visible=false})
+            InParam_rigtz:SetAttrs({IC_Visible=false})
+            InButtonSetRigParametersfromMetaData:SetAttrs({IC_Visible=false})
+            IC_NoRigReferenceCamera:SetAttrs({IC_Visible=false})
+        end
+    end
+
+
+    if inp == InViewSelection then
+        SaveCurrentView(time)
+        local v = InViewSelection:GetSource(time).Value
+        if v == 0 then
+            current_view = "LEFT"
+        else
+            current_view = "RIGHT"
+        end
+        LoadView(current_view)
+        -- print(current_view)
+        -- PrintTable(camera_storage)
+    end
+
+
+    if is_camera_param(inp) then
+        paramstr = GetParamsStr(time)
+    end
+
+
+    if inp == InCameraModel or inp == InEnableCameraParameters then
+        local enable = InEnableCameraParameters:GetSource(time).Value
+        local model = camera_models[math.floor(InCameraModel:GetSource(time).Value)+1]
+        if enable > 0.5 then
+            UpdateCameraUI(model)
+            InButtonSetParametersfromMetaData:SetAttrs({IC_Visible=true})
+        else
+            UpdateCameraUI(nil)
+            InButtonSetParametersfromMetaData:SetAttrs({IC_Visible=false})
+        end
+    end
+    
+
+    if inp == InButtonAddSaver and param.Value > 0.5 then
+        RunAddSaver(self, time)
+        if InEnableMask:GetSource(time).Value == 1 then
+            RunAddMaskSaver(self, time)
+        end
+    end
+
+
+    if inp == InButtonSetParametersfromMetaData and param.Value > 0.5 then
+        local raw = GetMetadataRaw(self, nil, time)
+
+        if raw then
+            local cam_model = GetMetadataValue(self, "cameraModel", nil, time)
+            local cam_make = GetMetadataValue(self, "cameraMake", nil, time)
+            print(cam_model, cam_make)
+            if cam_model == "Blackmagic URSA Cine Immersive" then
+                local ilpd_str = raw:match("proimILPD = (.-)\nproimProjectionKind")
+                local ilpd = json.decode(ilpd_str)
+
+                if ilpd then
+                    local views = ilpd.captureDevice.views
+                    for _, view in ipairs(views) do
+                        local desc = view.viewDescription
+                        local intr = view.intrinsics
+                        local store = camera_storage[desc:upper()]
+                        if store then
+                            store.fxy = { intr.fx, intr.fy }
+                            store.cxy = { intr.centerX, intr.centerY }
+                            store.k1  = intr.distortions[1]
+                            store.k2  = intr.distortions[2]
+                            store.k3  = intr.distortions[3]
+                            store.p1  = intr.distortions[4]
+                            store.p2  = intr.distortions[5]
+                        end
+                    end
+                end
+                LoadView(current_view)
+                PrintTable(camera_storage)
+            end
+        end
+
+        width_mm, height_mm = GetSensorDimensions("ARRI", "ARRI ALEXA Mini LF", width_px, height_px)
+        if InParam_Sensorsizemm:GetSource(Point(width_mm, height_mm), 0).X == 0.0 or InParam_Sensorsizemm:GetSource(Point(width_mm, height_mm), 0).Y == 0.0 then
+            InParam_Sensorsizemm:SetSource(Point(width_mm, height_mm), 0)
+        end
+        if width_mm then
+            c_px = width_px / 2
+            c_py = height_px / 2
+            InParam_cxy:SetSource(Point(c_px, c_py), 0)
+        end
+
+        local focal_mm = nil
+        local focal_str = GetMetadataValue(self, "camera_focal", nil, time)
+        if focal_str then focal_mm = tonumber(focal_str) end
+        if width_mm and focal_mm then
+            fx_px = (focal_mm * width_px) / width_mm
+            fy_px = (focal_mm * height_px) / height_mm
+            InParam_f:SetSource(Number(fx_px), 0)
+            InParam_fxy:SetSource(Point(fx_px, fy_px), 0)
+        end
+        InEnableCameraParameters:SetSource(Number(1), 0)
+    end
+    
+
+    if inp == InButtonSetRigParametersfromMetaData and param.Value > 0.5 then
+        local raw = GetMetadataRaw(self, nil, time)
+
+        if raw then
+            local cam_model = GetMetadataValue(self, "cameraModel", nil, time)
+            if cam_model == "Blackmagic URSA Cine Immersive" then
+                local ilpd_str = raw:match("proimILPD = (.-)\nproimProjectionKind")
+                local ilpd = json.decode(ilpd_str)
+
+                if ilpd then
+                    local views = ilpd.captureDevice.views
+                    local q_left, t_left, q_right, t_right
+                    local ref
+                    local workflow_mode = GetStereoWorkflowMode(time)
+                    if workflow_mode == 2 then
+                        ref = "left"
+                    elseif workflow_mode == 3 then
+                        ref = "right"
+                    else
+                        ref = IC_NoRigReferenceCamera:GetSource(time).Value == 0 and "left" or "right"
+                    end
+
+                    for _, view in ipairs(views) do
+                        local desc = view.viewDescription
+                        local extr = view.extrinsics[1]
+                        if desc == "left" then
+                            q_left = extr.quat
+                            t_left = extr.translation
+                        elseif desc == "right" then
+                            q_right = extr.quat
+                            t_right = extr.translation
+                        end
+                    end
+
+                    local qref, tref, qother, tother
+                    if ref == "left" then
+                        qref, tref, qother, tother = q_left, t_left, q_right, t_right
+                    else
+                        qref, tref, qother, tother = q_right, t_right, q_left, t_left
+                    end
+
+                    local rx,ry,rz,rw = qother[1],qother[2],qother[3],qother[4]
+                    local lx,ly,lz,lw = qref[1],  qref[2],  qref[3],  qref[4]
+                    local clx,cly,clz,clw = -lx,-ly,-lz,lw
+                    local qrx = rw*clx + rx*clw + ry*clz - rz*cly
+                    local qry = rw*cly - rx*clz + ry*clw + rz*clx
+                    local qrz = rw*clz + rx*cly - ry*clx + rz*clw
+                    local qrw = rw*clw - rx*clx - ry*cly - rz*clz
+
+
+                    print("qrx ", qrx)
+                    print("qry ", qry)
+                    print("qrz ", qrz)
+                    print("qrw ", qrw)
+
+                    local tx = (tother[1] - tref[1]) / 1000.0
+                    local ty = (tother[2] - tref[2]) / 1000.0
+                    local tz = (tother[3] - tref[3]) / 1000.0
+
+                    InParam_rigqw:SetSource(Number(qrw), 0)
+                    InParam_rigqx:SetSource(Number(qrx), 0)
+                    InParam_rigqy:SetSource(Number(qry), 0)
+                    InParam_rigqz:SetSource(Number(qrz), 0)
+                    InParam_rigtx:SetSource(Number(tx), 0)
+                    InParam_rigty:SetSource(Number(ty), 0)
+                    InParam_rigtz:SetSource(Number(tz), 0)
+                end
+            end
+        end
+    end
+
+
+    if inp == InButtonFeatureExtractor and param.Value > 0.5 then
+        RunFeatureExtractor(self, time)
+    end
+
+
+    if inp == InButtonSequentialMatcher and param.Value > 0.5 then
+        RunSequentialMatcher(self, time)
+    end
+    
+
+    if inp == InButtonTransitiveMatcher and param.Value > 0.5 then
+        RunTransitiveMatcher(self, time)
+    end
+
+
+    if inp == InButtonMapper and param.Value > 0.5 then
+        RunMapper(self, time)
+    end
+
+
+    if inp == InButtonGlobalMapper and param.Value > 0.5 then
+        RunGlobalMapper(self, time)
+    end
+
+    if inp == InModelOrientationAligner and param.Value > 0.5 then
+        RunModelOrientationAligner(self, time)
+    end
+
+    
+    if inp == InButtonImporteCamera and param.Value > 0.5 then
+        local fisheye_models = {
+            OPENCV_FISHEYE = true, SIMPLE_RADIAL_FISHEYE = true,
+            RADIAL_FISHEYE = true, THIN_PRISM_FISHEYE = true,
+            RAD_TAN_THIN_PRISM_FISHEYE = true, SIMPLE_FISHEYE = true,
+            FISHEYE = true,
+        }
+        local selected = camera_models[math.floor(InCameraModel:GetSource(time).Value) + 1]
+        
+        if fisheye_models[selected] then
+            RunImporteSphericalCamera(self, time)
+        else
+            RunImportePlanarCamera(self, time)
+        end
+    end
+
+
+    if inp == InButtonImporteImportPointCloud and param.Value > 0.5 then
+        RunImportPointCloud(self, time)
+    end
+
+end
+
+function Process(req)
+    local img = InImage:GetValue(req)
+    if img then
+        -- tente de cacher les metadata Fusion
+        local lines = {}
+        for k, v in pairs(img.Metadata or {}) do
+            table.insert(lines, k .. " = " .. tostring(v))
+        end
+        table.sort(lines)
+        local raw = table.concat(lines, "\n")
+        meta_cache.raw = raw
+        meta_cache.map = nil
+        self:SetData("CachedMeta", raw)
+    end
+    OutImage:Set(req, img)
+end
