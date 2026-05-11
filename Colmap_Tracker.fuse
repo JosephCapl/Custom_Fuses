@@ -359,19 +359,32 @@ local function CamerasTxtToCameras(filepath)
     return cameras
 end
 
-local function GetStereoWorkflowMode(time)
-    if not InStereoWorkflow then return 0 end
-    return math.floor(InStereoWorkflow:GetSource(time).Value + 0.5)
+local function ParseRigTX(path)
+    local f = io.open(path .. "sparse/0/rig.txt", "r")
+    if not f then return nil end
+    for line in f:lines() do
+        if not line:match("^#") and line:match("%S") then
+            -- champs: RIG_ID NUM_SENSORS REF_TYPE REF_ID SENSOR_TYPE SENSOR_ID HAS_POSE QW QX QY QZ TX TY TZ
+            local vals = {}
+            for v in line:gmatch("[%S]+") do table.insert(vals, v) end
+            -- TX est à l'index 12 (0-based: QW=9 QX=10 QY=11 QZ=12... attends)
+            -- 1=RIG_ID 2=NUM_SENSORS 3=REF_TYPE 4=REF_ID 5=SENSOR_TYPE 6=SENSOR_ID 7=HAS_POSE 8=QW 9=QX 10=QY 11=QZ 12=TX
+            local tx = tonumber(vals[12])
+            f:close()
+            if tx then return math.abs(tx) end
+        end
+    end
+    f:close()
+    return nil
 end
 
 local function GetReferenceCameraFromWorkflow(time)
     local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
-    if stereo_mode == 3 then return "camera1" end
-    if stereo_mode == 4 then return "camera2" end
-    if IC_NoRigReferenceCamera and IC_NoRigReferenceCamera:GetSource(time).Value > 0.5 then
+    if stereo_mode < 4 then
+        return "camera1" 
+    else
         return "camera2"
     end
-    return "camera1"
 end
 
 local function RunAddSaver(self, time)
@@ -508,7 +521,7 @@ local function RunFeatureExtractor(self, time)
     local colmap_exe = get_colmap()
     local selected = camera_models[math.floor(InCameraModel:GetSource(time).Value) + 1]
     local enable_params = InEnableCameraParameters:GetSource(time).Value
-    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
     local max_features = math.floor(InMaxFeatureFeatureExtractor:GetSource(time).Value)
     local max_resolution = math.floor(InMaxResolutionFeatureExtractor:GetSource(time).Value)
     local arg_max_features = max_features > 0 and (' --SiftExtraction.max_num_features ' .. max_features) or ""
@@ -528,7 +541,7 @@ local function RunFeatureExtractor(self, time)
     local rawPath = InFilename:GetSource(time).Value
     local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
 
-    if stereo == 3 or stereo == 4 then
+    if stereo_mode == 3 or stereo_mode == 4 then
         local function has_jpg(dir)
             local sep = package.config:sub(1,1)
             local cmd = sep == "\\" 
@@ -541,7 +554,7 @@ local function RunFeatureExtractor(self, time)
             return result ~= nil and result ~= ""
         end
         if not has_jpg(path .. "camera1/") or not has_jpg(path .. "camera2/") then
-            stereo = 0
+            stereo_mode = 0
             InStereoWorkflow:SetSource(Number(0), time)
         end
     end
@@ -551,7 +564,7 @@ local function RunFeatureExtractor(self, time)
 
     -- Génération du rig.json si stéréo
     local rig_path = ""
-    if stereo == 3 or stereo == 4 then
+    if stereo_mode == 3 or stereo_mode == 4 then
         local ref = GetReferenceCameraFromWorkflow(time)
         local other = ref == "camera1" and "camera2" or "camera1"
         local qw = InParam_rigqw:GetSource(time).Value
@@ -586,7 +599,7 @@ local function RunFeatureExtractor(self, time)
         if f then f:write(rig_json); f:close() end
         print("[RIG] JSON contenu :\n" .. rig_json)
     end
-    print(stereo)
+    print(stereo_mode)
 
     self.Comp:Execute(string.format([[
         local tool = comp:FindTool(%q)
@@ -594,7 +607,7 @@ local function RunFeatureExtractor(self, time)
         local rawPath = tool.WorkingFolder[comp.CurrentTime]
         local path = comp:MapPath(rawPath)
         path = path:gsub("\\", "/")
-        local stereo = %s
+        local stereo_mode = %s
         local selected = %q
         local arg_max_features = %q
         local arg_max_resolution = %q
@@ -629,7 +642,7 @@ local function RunFeatureExtractor(self, time)
             end
         end
 
-        if stereo == 3 or stereo == 4 then
+        if stereo_mode == 3 or stereo_mode == 4 then
             print("=== Feature extraction LEFT ===")
             run_extractor(path .. "Camera1", cam_params_left, enable_mask and (path .. "MaskCamera1/Camera1_0000.jpg") or nil)
             print("=== Feature extraction RIGHT ===")
@@ -650,7 +663,7 @@ local function RunFeatureExtractor(self, time)
             run_extractor(path .. "Camera1", cam_params_left, enable_mask and (path .. "MaskCamera1/Camera1_0000.jpg") or nil)
         end
 
-    ]], self.Name, colmap_exe, tostring(stereo), selected, arg_max_features, arg_max_resolution, cam_params_left, cam_params_right, rig_path, tostring(enable_mask)))
+    ]], self.Name, colmap_exe, tostring(stereo_mode), selected, arg_max_features, arg_max_resolution, cam_params_left, cam_params_right, rig_path, tostring(enable_mask)))
 end
 
 local function RunSequentialMatcher(self, time)
@@ -858,7 +871,8 @@ local function RunModelOrientationAligner(self, time)
 end
 
 local function RunImportePlanarCamera(self, time)
-    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local Interoculaire = ParseRigTX(path) or 0.064
     local colmap_exe = get_colmap()
     local rawPath = InFilename:GetSource(time).Value
     local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
@@ -910,6 +924,23 @@ local function RunImportePlanarCamera(self, time)
         table.insert(s, "local cam = comp:AddTool('Camera3D')")
         table.insert(s, "flow:SetPos(cam, x+1, y)")
         table.insert(s, "cam:SetAttrs({ TOOLS_Name = 'Camera3D' })")
+
+        if stereo_mode == 1 or stereo_mode == 3 then
+            table.insert(s, string.format([[
+                cam["Stereo.Nest"].Value = 1
+                cam:SetInput("Stereo.Mode", "Parallel", 0)
+                cam:SetInput("Stereo.StereoRigEye", "Left", 0)
+                cam:SetInput("Stereo.EyeSeparation", %f, 0)
+            ]], Interoculaire))
+        elseif stereo_mode == 2 or stereo_mode == 4 then
+            table.insert(s, string.format([[
+                cam["Stereo.Nest"].Value = 1
+                cam:SetInput("Stereo.Mode", "Parallel", 0)
+                cam:SetInput("Stereo.StereoRigEye", "Right", 0)
+                cam:SetInput("Stereo.EyeSeparation", %f, 0)
+            ]], Interoculaire))
+        end
+        
         for j = 1, 6 do
             table.insert(s, string.format("local sp%d = comp:AddTool('BezierSpline')", j))
             table.insert(s, string.format("cam['%s']:ConnectTo(sp%d.Value)", ch[j], j))
@@ -931,7 +962,8 @@ local function RunImportePlanarCamera(self, time)
 end
 
 local function RunImporteSphericalCamera(self, time)
-    local stereo = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    local Interoculaire = ParseRigTX(path) or 0.064
     local colmap_exe = get_colmap()
     local rawPath = InFilename:GetSource(time).Value
     local path = self.Comp:MapPath(rawPath):gsub("\\", "/"):gsub("/$", "") .. "/"
@@ -983,6 +1015,24 @@ local function RunImporteSphericalCamera(self, time)
         table.insert(s, "local cam = comp:AddTool('SphericalCamera3D')")
         table.insert(s, "flow:SetPos(cam, x+1, y)")
         table.insert(s, "cam:SetAttrs({ TOOLS_Name = 'SphericalCamera3D' })")
+        
+
+        if stereo_mode == 1 or stereo_mode == 3 then
+            table.insert(s, string.format([[
+                cam["Stereo.Nest"].Value = 1
+                cam:SetInput("Stereo.Mode", "Parallel", 0)
+                cam:SetInput("Stereo.StereoRigEye", "Left", 0)
+                cam:SetInput("Stereo.EyeSeparation", %f, 0)
+            ]], Interoculaire))
+        elseif stereo_mode == 2 or stereo_mode == 4 then
+            table.insert(s, string.format([[
+                cam["Stereo.Nest"].Value = 1
+                cam:SetInput("Stereo.Mode", "Parallel", 0)
+                cam:SetInput("Stereo.StereoRigEye", "Right", 0)
+                cam:SetInput("Stereo.EyeSeparation", %f, 0)
+            ]], Interoculaire))
+        end
+
         for j = 1, 6 do
             table.insert(s, string.format("local sp%d = comp:AddTool('BezierSpline')", j))
             table.insert(s, string.format("cam['%s']:ConnectTo(sp%d.Value)", ch[j], j))
@@ -1156,7 +1206,6 @@ local function PrintTable(t, indent)
     end
 
 end
-
 
 
 FuRegisterClass("test1", CT_Tool, {
@@ -1446,16 +1495,6 @@ function Create()
 
 
     InNestRigSetup = self:BeginControlNest("Rig Setup", "RigSetup", true)
-        IC_NoRigReferenceCamera = self:AddInput("Rig Reference Camera", "RigReferenceCamera", {
-            LINKID_DataType = "Number",
-            INPID_InputControl = "ComboControl",
-            INP_Default = 0.0,
-            INP_Integer = true,
-            INP_DoNotifyChanged = true,
-            INP_External = false,
-            { CCS_AddString = "LEFT" },
-            { CCS_AddString = "RIGHT" },
-        })
         InParam_rigqw = self:AddInput("rigqw", "Param_rigqw", {
             LINKID_DataType = "Number",
             INPID_InputControl = "SliderControl",
@@ -1800,11 +1839,10 @@ function OnAddToFlow()
 end
 
 function NotifyChanged(inp, param, time)
-
-
     local width_px, height_px
     local img = InImage:GetSource(time)
     local stereo_mode = math.floor(InStereoWorkflow:GetSource(time).Value)
+    
     if img then
         width_px = img.Width
         height_px = img.Height
@@ -1825,7 +1863,6 @@ function NotifyChanged(inp, param, time)
         end
     end
 
-    -- Enable/Disable the rig setup and the view selection
     if inp == InStereoWorkflow then
         if stereo_mode > 0 then
             InNestRigSetup:SetAttrs({IC_Visible=true})
@@ -1837,7 +1874,6 @@ function NotifyChanged(inp, param, time)
             InParam_rigty:SetAttrs({IC_Visible=true})
             InParam_rigtz:SetAttrs({IC_Visible=true})
             InButtonSetRigParametersfromMetaData:SetAttrs({IC_Visible=true})
-            IC_NoRigReferenceCamera:SetAttrs({IC_Visible=GetStereoWorkflowMode(time) == 1})
         else
             InNestRigSetup:SetAttrs({IC_Visible=false})
             InParam_rigqw:SetAttrs({IC_Visible=false})
@@ -1848,7 +1884,6 @@ function NotifyChanged(inp, param, time)
             InParam_rigty:SetAttrs({IC_Visible=false})
             InParam_rigtz:SetAttrs({IC_Visible=false})
             InButtonSetRigParametersfromMetaData:SetAttrs({IC_Visible=false})
-            IC_NoRigReferenceCamera:SetAttrs({IC_Visible=false})
         end
     end
 
@@ -1962,10 +1997,9 @@ function NotifyChanged(inp, param, time)
                     local views = ilpd.captureDevice.views
                     local q_left, t_left, q_right, t_right
                     local ref
-                    local workflow_mode = GetStereoWorkflowMode(time)
-                    if workflow_mode == 2 then
+                    if stereo_mode == 1 or stereo_mode == 3 then
                         ref = "left"
-                    elseif workflow_mode == 3 then
+                    elseif stereo_mode == 2 or stereo_mode == 4 then
                         ref = "right"
                     else
                         ref = IC_NoRigReferenceCamera:GetSource(time).Value == 0 and "left" or "right"
